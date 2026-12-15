@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
-"""Draw the profile charts from GitHub and WakaTime.
+"""Draw the GitHub profile cards from the GitHub GraphQL API.
 
-Public contribution calendars omit commits in private repositories unless the
-profile setting is on. This script counts those commits on the default branch
-and adds the dates to the chart. Repository names are never written into the SVG.
+Every card is rendered as a light/dark SVG pair. Data sources:
+- Contribution calendar and public repositories: always available with any token.
+- Private-repository commits: added only when the token can see private repos and
+  the public calendar does not already include them (profile setting
+  "Include private contributions on my profile").
+- Coding rhythm: commit timestamps (UTC+8) of commits authored on the default
+  branches of repositories visible to the token.
+
+If the optional token cannot see private repositories the cards are still
+redrawn from public data, so the profile never gets stuck on stale images.
+Repository names are never written into the SVGs.
 """
 
 from __future__ import annotations
 
 import json
 import os
-import subprocess
 import urllib.error
 import urllib.request
 from collections import Counter
@@ -22,11 +29,16 @@ from xml.sax.saxutils import escape
 LOGIN = os.environ.get("PROFILE_LOGIN", "kiki3231").strip() or "kiki3231"
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "profile"
+ICONS = Path(__file__).with_name("icons.json")
 MANIFEST = OUT / "manifest.json"
 API = "https://api.github.com/graphql"
-WAKATIME_URL = "https://wakatime.com/api/v1/users/current/stats/last_7_days"
 TZ = timezone(timedelta(hours=8))
-WIDTH = 720
+WIDTH = 860
+CARD_RX = 18
+
+SANS = "'Segoe UI', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', sans-serif"
+MONO = "ui-monospace, SFMono-Regular, 'Cascadia Mono', Menlo, Consolas, 'Liberation Mono', monospace"
+SERIF = "Georgia, 'Iowan Old Style', 'Palatino Linotype', 'Songti SC', serif"
 
 MARKUP = {
     "HTML",
@@ -43,91 +55,163 @@ MARKUP = {
     "CMake",
 }
 
+HERO_EYEBROW = "HELLO, I'M"
+HERO_TAGLINE = "大学生 · 全栈开发 · AI 与游戏爱好者"
+HERO_MOTTO = "believing nerds can save the world."
+
+# (group label, [(simple-icons slug, display name)])
+STACK = [
+    (
+        "语言",
+        [
+            ("go", "Go"),
+            ("openjdk", "Java"),
+            ("python", "Python"),
+            ("typescript", "TypeScript"),
+            ("javascript", "JavaScript"),
+            ("rust", "Rust"),
+        ],
+    ),
+    (
+        "前端",
+        [
+            ("vuedotjs", "Vue"),
+            ("react", "React"),
+            ("html5", "HTML5"),
+            ("css", "CSS3"),
+        ],
+    ),
+    (
+        "数据",
+        [
+            ("mysql", "MySQL"),
+            ("postgresql", "PostgreSQL"),
+            ("redis", "Redis"),
+        ],
+    ),
+    (
+        "工具",
+        [
+            ("docker", "Docker"),
+            ("linux", "Linux"),
+            ("git", "Git"),
+        ],
+    ),
+]
+
+ICON_COLORS = {
+    "light": {
+        "go": "#0EA5C4",
+        "openjdk": "#E76F00",
+        "python": "#3776AB",
+        "typescript": "#3178C6",
+        "javascript": "#C9A227",
+        "rust": "#C4562B",
+        "vuedotjs": "#41B883",
+        "react": "#149ECA",
+        "html5": "#E34F26",
+        "css": "#663399",
+        "mysql": "#4479A1",
+        "postgresql": "#4169E1",
+        "redis": "#DC382D",
+        "docker": "#2496ED",
+        "linux": "#B07D00",
+        "git": "#F05033",
+    },
+    "dark": {
+        "go": "#22C3E6",
+        "openjdk": "#F5822B",
+        "python": "#5B9BD5",
+        "typescript": "#4B9EEA",
+        "javascript": "#F7DF1E",
+        "rust": "#E0794A",
+        "vuedotjs": "#4FC08D",
+        "react": "#61DAFB",
+        "html5": "#F06543",
+        "css": "#9B6BD1",
+        "mysql": "#5A9BC9",
+        "postgresql": "#6B8AFD",
+        "redis": "#FF6B5E",
+        "docker": "#4DA6F0",
+        "linux": "#E5B93C",
+        "git": "#F46B52",
+    },
+}
+
 
 @dataclass(frozen=True)
 class Theme:
     name: str
     bg: str
+    soft: str
     ink: str
     muted: str
+    faint: str
     line: str
-    empty: str
-    scale: tuple[str, str, str, str]
-    track: str
-    fill: str
+    accent: str
+    hero_a: str
+    hero_b: str
+    glow: str
+    greens: tuple[str, str, str, str, str]  # empty + 4 levels
 
 
 LIGHT = Theme(
     name="light",
-    bg="#F7FAFB",
-    ink="#172430",
-    muted="#3C5364",
-    line="#D3E0E8",
-    empty="#E4EEF3",
-    scale=("#C9DCE8", "#7EADC4", "#2C6C8F", "#14364A"),
-    track="#E4EEF3",
-    fill="#2C6C8F",
+    bg="#FFFFFF",
+    soft="#F5F8FC",
+    ink="#0F1B2D",
+    muted="#4B5D73",
+    faint="#8494A8",
+    line="#E2E9F2",
+    accent="#4F46E5",
+    hero_a="#FCFDFF",
+    hero_b="#EDF2FF",
+    glow="#C7D2FE",
+    greens=("#EBEDF0", "#9BE9A8", "#40C463", "#30A14E", "#216E39"),
 )
 DARK = Theme(
     name="dark",
-    bg="#0E141B",
-    ink="#E7EEF4",
-    muted="#C5D5E0",
-    line="#2A3A48",
-    empty="#1B242E",
-    scale=("#1C3D52", "#2C6B8A", "#8EC4DC", "#E5F3FA"),
-    track="#1B242E",
-    fill="#8EC4DC",
+    bg="#0E141C",
+    soft="#161E2A",
+    ink="#E8EEF6",
+    muted="#9FB0C3",
+    faint="#6B7C90",
+    line="#263241",
+    accent="#8B95FF",
+    hero_a="#101824",
+    hero_b="#171B36",
+    glow="#3F44A8",
+    greens=("#1A222C", "#0E4429", "#006D32", "#26A641", "#39D353"),
 )
 THEMES = (LIGHT, DARK)
-USE_GH = False
 
-FONT = "'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif"
-DISPLAY = "Georgia, 'Iowan Old Style', 'Palatino Linotype', Palatino, serif"
+
+# --------------------------------------------------------------------------- #
+# GitHub API
+# --------------------------------------------------------------------------- #
 
 
 def graphql(query: str, token: str, variables: dict | None = None) -> dict:
-    global USE_GH
-    payload = {"query": query}
+    payload: dict = {"query": query}
     if variables:
         payload["variables"] = variables
     raw = json.dumps(payload).encode()
-    body = None
-    if not USE_GH:
-        try:
-            req = urllib.request.Request(
-                API,
-                data=raw,
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Content-Type": "application/json",
-                    "User-Agent": "kiki3231-profile",
-                    "Accept": "application/json",
-                },
-            )
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                body = json.load(resp)
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", "replace")[:240]
-            raise RuntimeError(f"GitHub API {exc.code}: {detail}") from exc
-        except (urllib.error.URLError, TimeoutError, OSError):
-            USE_GH = True
-    if body is None:
-        env = os.environ.copy()
-        env["GH_TOKEN"] = token
-        for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
-            env.pop(key, None)
-        completed = subprocess.run(
-            ["gh", "api", "graphql", "--input", "-"],
-            input=raw,
-            capture_output=True,
-            env=env,
-            check=False,
+    try:
+        req = urllib.request.Request(
+            API,
+            data=raw,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+                "User-Agent": f"{LOGIN}-profile",
+                "Accept": "application/json",
+            },
         )
-        if completed.returncode != 0:
-            detail = completed.stderr.decode("utf-8", "replace")[:240]
-            raise RuntimeError(f"gh api graphql failed: {detail}") from None
-        body = json.loads(completed.stdout.decode("utf-8"))
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            body = json.load(resp)
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", "replace")[:240]
+        raise RuntimeError(f"GitHub API {exc.code}: {detail}") from exc
     if body.get("errors"):
         message = body["errors"][0].get("message", "graphql error")
         raise RuntimeError(message)
@@ -156,142 +240,120 @@ def choose_token() -> str:
     raise SystemExit("no working GitHub token")
 
 
-def fetch_public(token: str) -> dict:
-    query = """
-    query($login: String!) {
-      user(login: $login) {
-        id
-        contributionsCollection {
-          totalCommitContributions
-          restrictedContributionsCount
-          contributionCalendar {
-            totalContributions
-            weeks {
-              contributionDays { date contributionCount }
-            }
-          }
+PROFILE_QUERY = """
+query($login: String!) {
+  user(login: $login) {
+    id
+    name
+    followers { totalCount }
+    contributionsCollection {
+      totalCommitContributions
+      restrictedContributionsCount
+      contributionCalendar {
+        totalContributions
+        weeks { contributionDays { date contributionCount } }
+      }
+    }
+    repositories(first: 100, ownerAffiliations: OWNER, isFork: false, orderBy: {field: PUSHED_AT, direction: DESC}) {
+      nodes {
+        name
+        isPrivate
+        stargazerCount
+        languages(first: 8, orderBy: {field: SIZE, direction: DESC}) {
+          edges { size node { name color } }
         }
-        repositories(first: 100, ownerAffiliations: OWNER, isFork: false, privacy: PUBLIC) {
-          nodes {
-            name
-            stargazerCount
-            languages(first: 8, orderBy: {field: SIZE, direction: DESC}) {
-              edges { size node { name color } }
-            }
+      }
+    }
+  }
+}
+"""
+
+HISTORY_QUERY = """
+query($owner: String!, $name: String!, $since: GitTimestamp!, $author: ID!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    defaultBranchRef {
+      target {
+        ... on Commit {
+          history(first: 100, after: $cursor, since: $since, author: {id: $author}) {
+            pageInfo { hasNextPage endCursor }
+            nodes { authoredDate }
           }
         }
       }
     }
+  }
+}
+"""
+
+
+def fetch_profile(token: str) -> dict:
+    return graphql(PROFILE_QUERY, token, {"login": LOGIN})["user"]
+
+
+def fetch_history(
+    token: str, author_id: str, repos: list[tuple[str, bool]], since: str
+) -> tuple[Counter, Counter, int]:
+    """Collect commit timestamps for every visible owned repository.
+
+    Returns (private commits per local date, commits per (weekday, hour),
+    total private commits).
     """
-    return graphql(query, token, {"login": LOGIN})["user"]
-
-
-def fetch_private_days(token: str, author_id: str, since: str) -> tuple[Counter, int] | None:
-    """Return commit counts by local date, or None when private repos are hidden.
-
-    Repository names stay in memory for the API call and are not printed.
-    Actions logs for this public repository are public.
-    """
-    listed = graphql(
-        """
-        query($login: String!) {
-          user(login: $login) {
-            repositories(first: 50, ownerAffiliations: OWNER, isFork: false, privacy: PRIVATE) {
-              nodes { name }
-            }
-          }
-        }
-        """,
-        token,
-        {"login": LOGIN},
-    )
-    repos = [node["name"] for node in listed["user"]["repositories"]["nodes"] if node.get("name")]
-    if not repos:
-        print("private repositories are not visible to this token")
-        return None
-
-    counts: Counter = Counter()
-    total = 0
-    history = """
-    query($owner: String!, $name: String!, $since: GitTimestamp!, $author: ID!, $cursor: String) {
-      repository(owner: $owner, name: $name) {
-        defaultBranchRef {
-          target {
-            ... on Commit {
-              history(first: 100, after: $cursor, since: $since, author: {id: $author}) {
-                pageInfo { hasNextPage endCursor }
-                nodes { authoredDate }
-              }
-            }
-          }
-        }
-      }
-    }
-    """
-    for name in repos:
+    private_days: Counter = Counter()
+    slots: Counter = Counter()
+    private_total = 0
+    for name, is_private in repos:
         cursor = None
-        repo_total = 0
-        for _ in range(20):
-            data = graphql(
-                history,
-                token,
-                {
-                    "owner": LOGIN,
-                    "name": name,
-                    "since": since,
-                    "author": author_id,
-                    "cursor": cursor,
-                },
-            )
-            ref = (data.get("repository") or {}).get("defaultBranchRef")
-            target = (ref or {}).get("target") or {}
-            page = (target.get("history") or {})
+        for _ in range(60):
+            try:
+                data = graphql(
+                    HISTORY_QUERY,
+                    token,
+                    {
+                        "owner": LOGIN,
+                        "name": name,
+                        "since": since,
+                        "author": author_id,
+                        "cursor": cursor,
+                    },
+                )
+            except RuntimeError:
+                print("skipped history of one repository (not accessible)")
+                break
+            target = ((data.get("repository") or {}).get("defaultBranchRef") or {}).get("target") or {}
+            page = target.get("history") or {}
             for node in page.get("nodes") or []:
                 raw = node.get("authoredDate")
                 if not raw:
                     continue
-                local = datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(TZ).date().isoformat()
-                counts[local] += 1
-                repo_total += 1
+                local = datetime.fromisoformat(raw.replace("Z", "+00:00")).astimezone(TZ)
+                slots[(local.weekday(), local.hour)] += 1
+                if is_private:
+                    private_days[local.date().isoformat()] += 1
+                    private_total += 1
             if not page.get("pageInfo", {}).get("hasNextPage"):
                 break
             cursor = page["pageInfo"]["endCursor"]
-        total += repo_total
-    print(f"private commits {total}")
-    return counts, total
+    return private_days, slots, private_total
 
 
-def level(count: int) -> int:
-    if count <= 0:
-        return 0
-    if count == 1:
-        return 1
-    if count <= 3:
-        return 2
-    if count <= 6:
-        return 3
-    return 4
+# --------------------------------------------------------------------------- #
+# Data shaping
+# --------------------------------------------------------------------------- #
 
 
-def streaks(days: list[dict]) -> tuple[int, int]:
+def streak(days: list[dict]) -> tuple[int, int]:
     counts = [day["contributionCount"] for day in days]
     longest = current = 0
     for count in counts:
-        if count > 0:
-            current += 1
-            longest = max(longest, current)
-        else:
-            current = 0
+        current = current + 1 if count > 0 else 0
+        longest = max(longest, current)
     active = 0
-    end = len(counts) - 1
-    if counts and counts[-1] == 0 and end > 0:
-        end -= 1
-    for count in reversed(counts[: end + 1]):
-        if count <= 0:
-            break
+    index = len(counts) - 1
+    if index >= 0 and counts[index] == 0:
+        index -= 1  # today is not over yet, do not break the streak
+    while index >= 0 and counts[index] > 0:
         active += 1
-    if counts and counts[-1] == 0 and (end < 0 or counts[end] == 0):
-        active = 0
+        index -= 1
     return active, longest
 
 
@@ -301,321 +363,450 @@ def languages(repos: list[dict]) -> list[dict]:
     for repo in repos:
         for edge in repo["languages"]["edges"]:
             name = edge["node"]["name"]
+            if name in MARKUP:
+                continue
             sizes[name] = sizes.get(name, 0) + edge["size"]
             if edge["node"].get("color"):
                 colors[name] = edge["node"]["color"]
-    total = sum(sizes.values()) or 1
-    ranked = [item for item in sorted(sizes.items(), key=lambda item: item[1], reverse=True) if item[0] not in MARKUP][:6]
-    return [
-        {
-            "name": name,
-            "percent": size / total * 100,
-            "color": colors.get(name) or LIGHT.fill,
-        }
-        for name, size in ranked
+    ranked = sorted(sizes.items(), key=lambda item: item[1], reverse=True)
+    rows = [
+        {"name": name, "size": size, "color": colors.get(name) or "#8B96A8"}
+        for name, size in ranked[:5]
     ]
+    rest = sum(size for _, size in ranked[5:])
+    if rest:
+        rows.append({"name": "其他", "size": rest, "color": "#8B96A8"})
+    total = sum(row["size"] for row in rows) or 1
+    for row in rows:
+        row["percent"] = row["size"] / total * 100
+    return rows
 
 
 def stamp_now() -> str:
     return datetime.now(TZ).strftime("%Y-%m-%d %H:%M CST")
 
 
-def svg_open(width: int, height: int, label: str, theme: Theme) -> str:
-    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" role="img" aria-label="{escape(label)}">
-  <title>{escape(label)}</title>
-  <rect x="0.5" y="0.5" width="{width - 1}" height="{height - 1}" rx="14" fill="{theme.bg}" stroke="{theme.line}"/>"""
-
-
-def svg_close() -> str:
-    return "\n</svg>\n"
-
-
-GREEN = {
-    "light": ("#ebedf0", "#9be9a8", "#40c463", "#30a14e", "#216e39"),
-    "dark": ("#161b22", "#0e4429", "#006d32", "#26a641", "#39d353"),
-}
-
-
-def zh_duration(text: str) -> str:
-    import re
-
-    hours = re.search(r"(\d+)\s*hrs?", text or "")
-    minutes = re.search(r"(\d+)\s*mins?", text or "")
-    if not hours and not minutes:
-        return text
-    parts = []
-    if hours and int(hours.group(1)):
-        parts.append(f"{int(hours.group(1))} 小时")
-    if minutes and int(minutes.group(1)):
-        parts.append(f"{int(minutes.group(1))} 分钟")
-    return " ".join(parts) or "0 分钟"
-
-
-def render_contrib(theme: Theme, weeks: list[list[dict]], summary: str, total: int, generated: str) -> str:
-    cell, gap = 10, 2
-    step = cell + gap
-    grid_x = 40
-    grid_y = 72
-    height = 228
-    parts = [svg_open(WIDTH, height, f"过去一年 {total} 次贡献", theme)]
-    parts.append(
-        f"""
-  <text x="24" y="38" fill="{theme.ink}" font-family="{FONT}" font-size="18" font-weight="600">过去一年</text>
-  <text x="{WIDTH - 24}" y="40" text-anchor="end" fill="{theme.ink}" font-family="{DISPLAY}" font-size="26">{total}</text>"""
-    )
-    weekdays = ["", "一", "", "三", "", "五", ""]
-    for index, label in enumerate(weekdays):
-        if not label:
-            continue
-        y = grid_y + index * step + 9
-        parts.append(
-            f"""
-  <text x="22" y="{y}" text-anchor="end" fill="{theme.muted}" font-family="{FONT}" font-size="10">{label}</text>"""
-        )
-    for index, week in enumerate(weeks):
-        if any(datetime.fromisoformat(day["date"]).day == 1 for day in week):
-            month = next(
-                datetime.fromisoformat(day["date"]).month
-                for day in week
-                if datetime.fromisoformat(day["date"]).day == 1
-            )
-            parts.append(
-                f"""
-  <text x="{grid_x + index * step}" y="60" fill="{theme.muted}" font-family="{FONT}" font-size="11">{month}月</text>"""
-            )
-    greens = GREEN[theme.name]
-    for week_index, week in enumerate(weeks):
-        for day_index, day in enumerate(week):
-            count = day["contributionCount"]
-            shade = greens[0] if count <= 0 else greens[level(count)]
-            x = grid_x + week_index * step
-            y = grid_y + day_index * step
-            parts.append(
-                f"""
-  <rect x="{x}" y="{y}" width="{cell}" height="{cell}" rx="2" fill="{shade}"><title>{escape(day["date"])} · {count}</title></rect>"""
-            )
-    legend_x = WIDTH - 24 - 5 * 14 - 28
-    parts.append(
-        f"""
-  <text x="24" y="186" fill="{theme.ink}" font-family="{FONT}" font-size="13">{escape(summary)}</text>
-  <text x="24" y="210" fill="{theme.muted}" font-family="{FONT}" font-size="12">更新于 {escape(generated)}</text>
-  <text x="{legend_x - 8}" y="210" text-anchor="end" fill="{theme.muted}" font-family="{FONT}" font-size="11">少</text>"""
-    )
-    for index, color in enumerate(greens):
-        parts.append(
-            f"""
-  <rect x="{legend_x + index * 14}" y="200" width="10" height="10" rx="2" fill="{color}"/>"""
-        )
-    parts.append(
-        f"""
-  <text x="{legend_x + 5 * 14 + 4}" y="210" fill="{theme.muted}" font-family="{FONT}" font-size="11">多</text>"""
-    )
-    parts.append(svg_close())
-    return "".join(parts)
-
-
-def render_bars(
-    theme: Theme,
-    title: str,
-    label: str,
-    rows: list[tuple[str, str, float, str]],
-    generated: str,
-    stats: list[tuple[str, str]] | None = None,
-) -> str:
-    row_h = 32
-    stats = stats or []
-    rows_top = 108 if stats else 64
-    height = rows_top + max(len(rows), 1) * row_h + 28
-    parts = [svg_open(WIDTH, height, label, theme)]
-    parts.append(
-        f"""
-  <text x="24" y="36" fill="{theme.ink}" font-family="{FONT}" font-size="18" font-weight="600">{escape(title)}</text>"""
-    )
-    for index, (stat_label, stat_value) in enumerate(stats[:2]):
-        x = 24 + index * 220
-        parts.append(
-            f"""
-  <text x="{x}" y="64" fill="{theme.muted}" font-family="{FONT}" font-size="12">{escape(stat_label)}</text>
-  <text x="{x}" y="92" fill="{theme.ink}" font-family="{FONT}" font-size="22" font-weight="600">{escape(stat_value)}</text>"""
-        )
-    if not rows:
-        parts.append(
-            f"""
-  <text x="24" y="{rows_top + 8}" fill="{theme.muted}" font-family="{FONT}" font-size="14" dominant-baseline="central">这段时间没有记录</text>"""
-        )
-    for index, (name, value, ratio, color) in enumerate(rows):
-        center = rows_top + index * row_h + 16
-        width = max(4, round(360 * max(0.0, min(ratio, 1.0))))
-        parts.append(
-            f"""
-  <text x="24" y="{center}" fill="{theme.ink}" font-family="{FONT}" font-size="13" dominant-baseline="central">{escape(name)}</text>
-  <text x="{WIDTH - 24}" y="{center}" text-anchor="end" fill="{theme.muted}" font-family="{FONT}" font-size="12" dominant-baseline="central">{escape(value)}</text>
-  <rect x="156" y="{center - 4}" width="360" height="8" rx="4" fill="{theme.track}"/>
-  <rect x="156" y="{center - 4}" width="{width}" height="8" rx="4" fill="{color}"/>"""
-        )
-    parts.append(
-        f"""
-  <text x="24" y="{height - 16}" fill="{theme.muted}" font-family="{FONT}" font-size="12">更新于 {escape(generated)}</text>"""
-    )
-    parts.append(svg_close())
-    return "".join(parts)
-
-
-def write_pair(stem: str, render) -> None:
-    for theme in THEMES:
-        path = OUT / f"{stem}-{theme.name}.svg"
-        path.write_text(render(theme), encoding="utf-8")
-        text = path.read_text(encoding="utf-8").lower()
-        if "<svg" not in text:
-            raise SystemExit(f"{path.name} is empty")
-        for bad in ("rate limit", "bad credentials", "something went wrong"):
-            if bad in text:
-                raise SystemExit(f"{path.name} contains an error message")
-
-
 def load_manifest() -> dict:
     if not MANIFEST.exists():
         return {}
-    return json.loads(MANIFEST.read_text(encoding="utf-8"))
+    try:
+        return json.loads(MANIFEST.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
 
 
 def save_manifest(payload: dict) -> None:
     MANIFEST.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def build_github(token: str) -> None:
-    user = fetch_public(token)
-    calendar = user["contributionsCollection"]["contributionCalendar"]
-    weeks = [week["contributionDays"] for week in calendar["weeks"]]
-    days = [day for week in weeks for day in week]
-    since_day = datetime.fromisoformat(days[0]["date"]) - timedelta(days=1)
-    since = since_day.replace(tzinfo=TZ).isoformat()
-    try:
-        private = fetch_private_days(token, user["id"], since)
-    except RuntimeError as exc:
-        print(f"private contributions unavailable: {exc}")
-        private = None
-    previous = load_manifest()
-    if private is None and previous.get("private_access") and os.environ.get("FORCE_PUBLIC") != "1":
-        print("keeping the previous contribution chart; this token cannot see private repositories")
-        return
+# --------------------------------------------------------------------------- #
+# SVG helpers
+# --------------------------------------------------------------------------- #
 
-    private_days: Counter = Counter()
-    private_total = 0
-    if private is not None:
-        private_days, private_total = private
-    window = {day["date"] for day in days}
-    added = 0
-    for day in days:
-        extra = private_days.get(day["date"], 0)
-        if extra:
-            day["contributionCount"] += extra
-            added += extra
-    outside = sum(count for date, count in private_days.items() if date not in window)
-    if outside:
-        print(f"ignored {outside} private commits outside the chart window")
-    current, longest = streaks(days)
-    commits = user["contributionsCollection"]["totalCommitContributions"] + private_total
-    stars = sum(repo["stargazerCount"] or 0 for repo in user["repositories"]["nodes"])
-    total = sum(day["contributionCount"] for day in days)
-    summary = f"当前连续 {current} 天 · 最长 {longest} 天 · 提交 {commits} · 星标 {stars}"
-    if private_total:
-        summary += " · 含未公开仓库"
-    generated = stamp_now()
-    print(
-        f"contributions {total} commits {commits} private {private_total} "
-        f"added-to-calendar {added} streak {current}/{longest} stars {stars}"
+
+def text(
+    x: float,
+    y: float,
+    value: str,
+    fill: str,
+    size: float = 13,
+    *,
+    family: str = SANS,
+    weight: int | None = None,
+    anchor: str | None = None,
+    spacing: float | None = None,
+    opacity: float | None = None,
+    style: str | None = None,
+) -> str:
+    bits = [f'x="{x}"', f'y="{y}"', f'fill="{fill}"', f'font-family="{family}"', f'font-size="{size}"']
+    if weight:
+        bits.append(f'font-weight="{weight}"')
+    if anchor:
+        bits.append(f'text-anchor="{anchor}"')
+    if spacing is not None:
+        bits.append(f'letter-spacing="{spacing}"')
+    if opacity is not None:
+        bits.append(f'opacity="{opacity}"')
+    if style:
+        bits.append(f'font-style="{style}"')
+    return f'<text {" ".join(bits)}>{escape(str(value))}</text>'
+
+
+def card(theme: Theme, height: int, label: str, body: str, defs: str = "") -> str:
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{height}" viewBox="0 0 {WIDTH} {height}" role="img" aria-label="{escape(label)}">',
+        f"  <title>{escape(label)}</title>",
+    ]
+    if defs:
+        parts.append(f"  <defs>{defs}</defs>")
+    parts.append(
+        f'  <rect x="0.5" y="0.5" width="{WIDTH - 1}" height="{height - 1}" rx="{CARD_RX}" fill="{theme.bg}"/>'
     )
-
-    def draw(theme: Theme) -> str:
-        return render_contrib(theme, weeks, summary, total, generated)
-
-    write_pair("contrib", draw)
-    langs = languages(user["repositories"]["nodes"])
-
-    def draw_langs(theme: Theme) -> str:
-        peak = max((item["percent"] for item in langs), default=1) or 1
-        rows = [
-            (item["name"], f"{item['percent']:.1f}%", item["percent"] / peak, item["color"])
-            for item in langs
-        ]
-        return render_bars(theme, "公开仓库的语言", "公开仓库的语言占比", rows, generated)
-
-    write_pair("languages", draw_langs)
-    save_manifest(
-        {
-            "private_access": private is not None,
-            "includes_private_commits": private_total > 0,
-            "generated_at": generated,
-        }
+    parts.append(body)
+    parts.append(
+        f'  <rect x="0.5" y="0.5" width="{WIDTH - 1}" height="{height - 1}" rx="{CARD_RX}" fill="none" stroke="{theme.line}"/>'
     )
+    parts.append("</svg>\n")
+    return "\n".join(parts)
 
 
-def wakatime_stats(api_key: str) -> dict:
-    import base64
+def shade(theme: Theme, count: int, peak: int) -> str:
+    if count <= 0 or peak <= 0:
+        return theme.greens[0]
+    ratio = count / peak
+    if ratio <= 0.25:
+        return theme.greens[1]
+    if ratio <= 0.5:
+        return theme.greens[2]
+    if ratio <= 0.75:
+        return theme.greens[3]
+    return theme.greens[4]
 
-    token = base64.b64encode(f"{api_key}:".encode()).decode()
-    req = urllib.request.Request(
-        WAKATIME_URL,
-        headers={"Authorization": f"Basic {token}", "User-Agent": "kiki3231-profile"},
-    )
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        return json.load(resp)["data"]
+
+# --------------------------------------------------------------------------- #
+# Cards
+# --------------------------------------------------------------------------- #
 
 
-def write_wakatime(data: dict, generated: str) -> None:
-    languages = (data.get("languages") or [])[:5]
-    total_text = zh_duration(data.get("human_readable_total") or "0 mins")
-    daily = zh_duration(data.get("human_readable_daily_average") or "0 mins")
+def render_hero(theme: Theme, name: str) -> str:
+    height = 200
+    defs = f"""
+    <linearGradient id="hero-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="{theme.hero_a}"/>
+      <stop offset="1" stop-color="{theme.hero_b}"/>
+    </linearGradient>
+    <radialGradient id="hero-glow" cx="0.84" cy="0.08" r="0.8">
+      <stop offset="0" stop-color="{theme.glow}" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="{theme.glow}" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="hero-dots" width="20" height="20" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="1.05" fill="{theme.ink}" opacity="0.08"/>
+    </pattern>
+    <clipPath id="hero-clip">
+      <rect x="0.5" y="0.5" width="{WIDTH - 1}" height="{height - 1}" rx="{CARD_RX}"/>
+    </clipPath>"""
+    cx = WIDTH / 2
+    body = f"""  <g clip-path="url(#hero-clip)">
+    <rect width="{WIDTH}" height="{height}" fill="url(#hero-bg)"/>
+    <rect width="{WIDTH}" height="{height}" fill="url(#hero-dots)"/>
+    <rect width="{WIDTH}" height="{height}" fill="url(#hero-glow)"/>
+    <g fill="none" stroke="{theme.accent}" stroke-width="1">
+      <circle cx="{WIDTH - 40}" cy="-46" r="140" opacity="0.14"/>
+      <circle cx="{WIDTH - 40}" cy="-46" r="200" opacity="0.09"/>
+      <circle cx="20" cy="{height + 40}" r="120" opacity="0.10"/>
+    </g>
+    <circle cx="{cx - 62}" cy="50" r="3.2" fill="{theme.accent}">
+      <animate attributeName="opacity" values="1;0.25;1" dur="2.8s" repeatCount="indefinite"/>
+    </circle>
+    {text(cx + 4, 54, HERO_EYEBROW, theme.accent, 11.5, family=MONO, weight=600, anchor="middle", spacing=4)}
+    {text(cx, 112, name, theme.ink, 46, weight=700, anchor="middle", spacing=-0.6)}
+    {text(cx, 152, HERO_TAGLINE, theme.muted, 15, anchor="middle")}
+    {text(cx, 178, HERO_MOTTO, theme.muted, 14, family=SERIF, anchor="middle", style="italic", opacity=0.86)}
+  </g>"""
+    return card(theme, height, f"{name} · {HERO_TAGLINE}", body, defs)
 
-    def draw(theme: Theme) -> str:
-        rows = []
-        for item in languages:
-            percent = float(item.get("percent") or 0)
-            rows.append(
-                (
-                    str(item.get("name") or "Other"),
-                    zh_duration(str(item.get("text") or "")),
-                    percent / 100,
-                    theme.fill,
-                )
-            )
-        return render_bars(
-            theme,
-            "编码时长",
-            f"近 7 天编码 {total_text}",
-            rows,
-            generated,
-            stats=[("近 7 天", total_text), ("日均", daily)],
+
+def render_overview(
+    theme: Theme,
+    tiles: list[tuple[str, str]],
+    langs: list[dict],
+    generated: str,
+) -> str:
+    height = 238
+    parts: list[str] = []
+    parts.append(text(28, 37, "GitHub 概览", theme.ink, 17, weight=600))
+    parts.append(text(WIDTH - 28, 36, f"更新于 {generated}", theme.faint, 11, family=MONO, anchor="end"))
+
+    gap = 12
+    count = max(len(tiles), 1)
+    tile_w = (WIDTH - 56 - gap * (count - 1)) / count
+    for index, (label, value) in enumerate(tiles):
+        x = 28 + index * (tile_w + gap)
+        parts.append(
+            f'  <rect x="{x:.1f}" y="54" width="{tile_w:.1f}" height="80" rx="12" fill="{theme.soft}"/>'
+        )
+        parts.append(text(round(x + 16, 1), 84, label, theme.muted, 11.5))
+        parts.append(
+            text(round(x + 16, 1), 122, value, theme.ink, 27, family=MONO, weight=600, spacing=-0.5)
         )
 
-    write_pair("wakatime", draw)
-    print(f"wakatime {total_text}")
+    parts.append(text(28, 168, "语言构成", theme.ink, 13, weight=600))
+    parts.append(text(WIDTH - 28, 167, "公开仓库 · 按代码量", theme.faint, 11, anchor="end"))
+
+    bar_y, bar_h = 182, 12
+    if langs:
+        gaps = 3
+        usable = WIDTH - 56 - gaps * (len(langs) - 1)
+        x = 28.0
+        for item in langs:
+            w = max(6.0, usable * item["size"] / max(sum(row["size"] for row in langs), 1))
+            parts.append(
+                f'  <rect x="{x:.1f}" y="{bar_y}" width="{w:.1f}" height="{bar_h}" rx="6" fill="{item["color"]}"/>'
+            )
+            x += w + gaps
+        col_w = (WIDTH - 56) / len(langs)
+        for index, item in enumerate(langs):
+            cx = 28 + index * col_w
+            parts.append(f'  <circle cx="{cx + 4:.1f}" cy="217" r="4" fill="{item["color"]}"/>')
+            parts.append(text(round(cx + 14, 1), 221, item["name"], theme.ink, 12.5))
+            parts.append(
+                text(round(cx + col_w - 6, 1), 221, f"{item['percent']:.1f}%", theme.muted, 11.5, family=MONO, anchor="end")
+            )
+    else:
+        parts.append(text(28, bar_y + 20, "暂无公开仓库语言数据", theme.faint, 13))
+    return card(theme, height, "GitHub 概览", "\n  ".join(parts))
 
 
-def build_wakatime() -> None:
-    api_key = os.environ.get("WAKATIME_API_KEY", "").strip()
-    if not api_key:
-        existing = OUT / "wakatime-light.svg"
-        if existing.exists():
-            print("WAKATIME_API_KEY missing; keeping the current coding-time chart")
-            return
-        write_wakatime({"human_readable_total": "等待密钥", "human_readable_daily_average": "—", "languages": []}, stamp_now())
-        return
+def render_stack(theme: Theme, icons: dict[str, str]) -> str:
+    header_bottom = 60
+    row_h = 40
+    chip_h = 28
+    height = header_bottom + len(STACK) * row_h + 14
+    parts: list[str] = []
+    parts.append(text(28, 37, "技术栈", theme.ink, 17, weight=600))
+    parts.append(text(WIDTH - 28, 36, "TOOLBOX", theme.faint, 10.5, family=MONO, anchor="end", spacing=2.4))
+    colors = ICON_COLORS[theme.name]
+    for row_index, (group, items) in enumerate(STACK):
+        y = header_bottom + row_index * row_h
+        parts.append(text(28, y + 18.5, group, theme.muted, 12.5))
+        x = 112.0
+        for slug, label in items:
+            chip_w = 12 + 15 + 6 + len(label) * 7.25 + 13
+            parts.append(
+                f'  <rect x="{x:.1f}" y="{y}" width="{chip_w:.1f}" height="{chip_h}" rx="9" fill="{theme.soft}" stroke="{theme.line}" stroke-width="1"/>'
+            )
+            path = icons.get(slug)
+            if path:
+                parts.append(
+                    f'  <g transform="translate({x + 12:.1f},{y + 6.5}) scale(0.625)"><path d="{path}" fill="{colors.get(slug, theme.ink)}"/></g>'
+                )
+            parts.append(
+                text(round(x + 12 + 15 + 6, 1), y + 18.5, label, theme.ink, 12, family=MONO)
+            )
+            x += chip_w + 8
+    return card(theme, height, "技术栈", "\n  ".join(parts))
+
+
+def render_contrib(
+    theme: Theme,
+    weeks: list[list[dict]],
+    total: int,
+    footer: str,
+    today: str,
+) -> str:
+    height = 218
+    left, top = 46, 66
+    cell, gap = 12, 3
+    step = cell + gap
+    parts: list[str] = []
+    parts.append(text(28, 37, "贡献热力图", theme.ink, 17, weight=600))
+    parts.append(
+        f'  <text x="{WIDTH - 28}" y="38" text-anchor="end">'
+        f'<tspan fill="{theme.ink}" font-family="{MONO}" font-size="24" font-weight="600">{total}</tspan>'
+        f'<tspan dx="7" fill="{theme.muted}" font-family="{SANS}" font-size="12">次贡献</tspan></text>'
+    )
+
+    for index, label in ((1, "一"), (3, "三"), (5, "五")):
+        parts.append(text(36, top + index * step + 10, label, theme.faint, 10, anchor="end"))
+
+    day_peak = max((d["contributionCount"] for week in weeks for d in week), default=0) or 1
+    for week_index, week in enumerate(weeks):
+        for day_index, day in enumerate(week):
+            if day_index >= 7:
+                continue
+            x = left + week_index * step
+            y = top + day_index * step
+            shade_fill = shade(theme, day["contributionCount"], day_peak)
+            parts.append(
+                f'  <rect x="{x}" y="{y}" width="{cell}" height="{cell}" rx="2.5" fill="{shade_fill}"/>'
+            )
+            if day["date"] == today:
+                parts.append(
+                    f'  <rect x="{x}" y="{y}" width="{cell}" height="{cell}" rx="2.5" fill="none" stroke="{theme.accent}" stroke-width="1.4"/>'
+                )
+        # month labels: first day of a month inside the week
+        for day in week:
+            when = datetime.fromisoformat(day["date"])
+            if when.day == 1:
+                parts.append(
+                    text(left + week_index * step, top - 9, f"{when.month}月", theme.faint, 10)
+                )
+
+    parts.append(text(28, 196, footer, theme.muted, 12.5))
+    cell_step = 13
+    legend_x = WIDTH - 28 - 5 * cell_step - 18
+    parts.append(text(legend_x - 8, 196, "少", theme.faint, 10.5, anchor="end"))
+    for index, color in enumerate(theme.greens):
+        parts.append(
+            f'  <rect x="{legend_x + index * cell_step}" y="185" width="10" height="10" rx="2.5" fill="{color}"/>'
+        )
+    parts.append(text(legend_x + 5 * cell_step + 4, 196, "多", theme.faint, 10.5))
+    return card(theme, height, f"过去一年 {total} 次贡献", "\n  ".join(parts))
+
+
+def rhythm_summary(slots: Counter) -> str:
+    if not slots:
+        return ""
+    (weekday, hour), _ = max(slots.items(), key=lambda item: (item[1], -item[0][0], -item[0][1]))
+    names = "一二三四五六日"
+    total = sum(slots.values()) or 1
+    night = sum(count for (_, h), count in slots.items() if h >= 22 or h < 6)
+    share = round(night / total * 100)
+    return f"最活跃 · 周{names[weekday]} {hour:02d}:00  ·  夜间 22–06 点占 {share}%"
+
+
+def render_rhythm(theme: Theme, slots: Counter, note: str) -> str:
+    height = 276
+    left, top = 46, 62
+    cw, ch, gap = 29, 18, 4
+    parts: list[str] = []
+    parts.append(text(28, 37, "编码节奏", theme.ink, 17, weight=600))
+    caption = "最近 52 周 · 提交时间（UTC+8）"
+    if note:
+        caption += f" · {note}"
+    parts.append(text(WIDTH - 28, 36, caption, theme.faint, 11.5, anchor="end"))
+
+    weekdays = ["一", "二", "三", "四", "五", "六", "日"]
+    for row, label in enumerate(weekdays):
+        y = top + row * (ch + gap) + ch / 2 + 3.5
+        parts.append(text(36, y, label, theme.faint, 10, anchor="end"))
+
+    peak = max(slots.values(), default=0) or 1
+    for row in range(7):
+        for hour in range(24):
+            count = slots.get((row, hour), 0)
+            x = left + hour * (cw + gap)
+            y = top + row * (ch + gap)
+            parts.append(
+                f'  <rect x="{x}" y="{y}" width="{cw}" height="{ch}" rx="4" fill="{shade(theme, count, peak)}"/>'
+            )
+    for hour in range(0, 24, 3):
+        x = left + hour * (cw + gap) + cw / 2
+        parts.append(text(x, top + 7 * (ch + gap) + 12, str(hour), theme.faint, 9.5, family=MONO, anchor="middle"))
+
+    summary = rhythm_summary(slots)
+    footer_y = top + 7 * (ch + gap) + 40
+    if summary:
+        parts.append(f'  <circle cx="32" cy="{footer_y - 4.5:.0f}" r="3" fill="{theme.accent}"/>')
+        parts.append(text(44, footer_y, summary, theme.muted, 12))
+    else:
+        parts.append(text(28, footer_y, "还没有可用的提交时间数据", theme.faint, 12.5))
+    return card(theme, height, "最近 52 周编码节奏", "\n  ".join(parts))
+
+
+# --------------------------------------------------------------------------- #
+# Build
+# --------------------------------------------------------------------------- #
+
+
+def write_pair(stem: str, render) -> None:
+    for theme in THEMES:
+        path = OUT / f"{stem}-{theme.name}.svg"
+        svg = render(theme)
+        low = svg.lower()
+        if "<svg" not in low or "</svg>" not in low:
+            raise SystemExit(f"{path.name} looks incomplete")
+        for bad in ("traceback", "bad credentials", "rate limit", "something went wrong"):
+            if bad in low:
+                raise SystemExit(f"{path.name} contains an error message: {bad}")
+        path.write_text(svg, encoding="utf-8")
+
+
+def build_github(token: str) -> None:
+    user = fetch_profile(token)
+    name = (user.get("name") or LOGIN).strip()
+    collection = user["contributionsCollection"]
+    calendar = collection["contributionCalendar"]
+    weeks = [week["contributionDays"] for week in calendar["weeks"]]
+    days = [day for week in weeks for day in week]
+    today = datetime.now(TZ).date().isoformat()
+    since = (
+        datetime.fromisoformat(days[0]["date"]) - timedelta(days=1)
+    ).replace(tzinfo=TZ).isoformat()
+
+    repos = user["repositories"]["nodes"]
+    visibility = [(repo["name"], bool(repo["isPrivate"])) for repo in repos]
+    private_names = [name_ for name_, priv in visibility if priv]
     try:
-        write_wakatime(wakatime_stats(api_key), stamp_now())
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")[:180]
-        print(f"WakaTime API {exc.code}: {detail}")
-        if not (OUT / "wakatime-light.svg").exists():
-            raise SystemExit("WakaTime failed and no previous chart exists") from exc
-        print("keeping the current coding-time chart")
+        private_days, slots, private_total = fetch_history(token, user["id"], visibility, since)
+    except RuntimeError as exc:
+        print(f"history unavailable: {exc}")
+        private_days, slots, private_total = Counter(), Counter(), 0
+
+    restricted = collection["restrictedContributionsCount"]
+    private_added = 0
+    includes_private = False
+    if restricted > 0:
+        includes_private = True  # the public calendar already carries private contributions
+    elif private_days:
+        window = {day["date"] for day in days}
+        for day in days:
+            added = private_days.get(day["date"], 0) if day["date"] in window else 0
+            if added:
+                day["contributionCount"] += added
+                private_added += added
+        includes_private = private_added > 0
+
+    previous = load_manifest()
+    if previous.get("private_access") and not private_names and restricted == 0:
+        print(
+            "::warning::Private repositories are not visible to this token; charts only include public data. "
+            "Enable 'Include private contributions on my profile' in GitHub settings or renew PAT_TOKEN."
+        )
+    if not includes_private:
+        print("private contributions are not included in this run")
+
+    public_nodes = [repo for repo in repos if not repo["isPrivate"]]
+    total = sum(day["contributionCount"] for day in days)
+    commits = collection["totalCommitContributions"] + private_added
+    current, longest = streak(days)
+    stars = sum(repo["stargazerCount"] or 0 for repo in public_nodes)
+    public_repos = len(public_nodes)
+    followers = user["followers"]["totalCount"]
+    generated = stamp_now()
+
+    footer = f"当前连续 {current} 天 · 最长 {longest} 天 · 提交 {commits} · 星标 {stars}"
+    if includes_private:
+        footer += " · 含未公开仓库"
+    print(
+        f"contributions {total} commits {commits} private {private_total} added {private_added} "
+        f"streak {current}/{longest} stars {stars} repos {public_repos} followers {followers} slots {sum(slots.values())}"
+    )
+
+    icons = json.loads(ICONS.read_text(encoding="utf-8"))["icons"]
+    lang_rows = languages(public_nodes)
+    tiles = [
+        ("近一年贡献", str(total)),
+        ("近一年提交", str(commits)),
+        ("星标", str(stars)),
+        ("公开仓库", str(public_repos)),
+        ("关注者", str(followers)),
+    ]
+    history_note = "含未公开仓库" if private_names and slots else ("仅公开数据" if not private_names else "")
+
+    write_pair("hero", lambda theme: render_hero(theme, name))
+    write_pair("overview", lambda theme: render_overview(theme, tiles, lang_rows, generated))
+    write_pair("stack", lambda theme: render_stack(theme, icons))
+    write_pair("contrib", lambda theme: render_contrib(theme, weeks, total, footer, today))
+    write_pair("rhythm", lambda theme: render_rhythm(theme, slots, history_note))
+
+    save_manifest(
+        {
+            "generated_at": generated,
+            "private_access": bool(private_names),
+            "includes_private_commits": includes_private,
+            "contributions": total,
+            "commits": commits,
+            "stars": stars,
+            "public_repos": public_repos,
+            "followers": followers,
+        }
+    )
 
 
 def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     build_github(choose_token())
-    build_wakatime()
     return 0
 
 
