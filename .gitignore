@@ -8,3 +8,4 @@ _*.graphql
 _*.py
 _*.json
 _preview.html
+.workbuddy/
