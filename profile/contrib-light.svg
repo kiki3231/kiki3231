@@ -385,7 +385,8 @@
     <rect x="826" y="66" width="12" height="12" rx="2.5" fill="#EBEDF0"/>
     <rect x="826" y="81" width="12" height="12" rx="2.5" fill="#EBEDF0"/>
     <rect x="826" y="96" width="12" height="12" rx="2.5" fill="#EBEDF0"/>
-    <rect x="826" y="96" width="12" height="12" rx="2.5" fill="none" stroke="#4F46E5" stroke-width="1.4"/>
+    <rect x="826" y="111" width="12" height="12" rx="2.5" fill="#EBEDF0"/>
+    <rect x="826" y="111" width="12" height="12" rx="2.5" fill="none" stroke="#4F46E5" stroke-width="1.4"/>
   <text x="28" y="196" fill="#4B5D73" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.5">当前连续 0 天 · 最长 33 天 · 提交 369 · 星标 12 · 含未公开仓库</text>
   <text x="741" y="196" fill="#8494A8" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="10.5" text-anchor="end">少</text>
     <rect x="749" y="185" width="10" height="10" rx="2.5" fill="#EBEDF0"/>
